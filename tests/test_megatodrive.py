@@ -47,6 +47,9 @@ class FakeProc:
     def wait(self, timeout=None):
         return self._rc
 
+    def poll(self):
+        return self._rc
+
     def terminate(self):
         self.terminated = True
 
@@ -251,7 +254,8 @@ class TransferTests(unittest.TestCase):
             holder["proc"] = proc
             return proc
         result = self.run_it(popen)
-        self.assertEqual(result["status"], "cancelled")
+        # No verified MEGAcmd transfer tag: stop is unconfirmed.
+        self.assertEqual(result["status"], "incomplete-unverified")
         self.assertTrue(holder["proc"].terminated)
 
     def test_logs_redact_key(self):
@@ -276,3 +280,109 @@ class SourceGuardTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class HotfixRegressionTests(TransferTests):
+    def test_existing_probe_byte_identical(self):
+        probe = self.root / ".megatodrive-write-test"
+        probe.write_bytes(b"user-data\x00\xff")
+        NS["verify_drive_root"](self.root)
+        self.assertEqual(probe.read_bytes(), b"user-data\x00\xff")
+        leftovers = [p for p in self.root.iterdir()
+                     if p.name.startswith(".megatodrive-write-test-")]
+        self.assertEqual(leftovers, [])
+
+    def test_old_partial_not_published(self):
+        dest = self.root / "Downloads"
+        old = dest / ".megatodrive-staging" / NS["_job_key"](LINK) / "attempt-old"
+        old.mkdir(parents=True)
+        (old / "stale.bin").write_bytes(b"stale")
+        result = self.run_it(fake_popen_factory({"fresh.bin": b"fresh"}))
+        self.assertEqual(result["status"], "completed")
+        self.assertEqual(result["files"], ["fresh.bin"])
+        self.assertFalse((dest / "stale.bin").exists())
+        self.assertTrue((old / "stale.bin").exists())  # preserved separately
+
+    def test_folder_retry_no_duplicate_rename_mode(self):
+        first = self.run_it(
+            fake_popen_factory({"Album/a.txt": b"a", "Album/b.txt": b"bb"}),
+            link=FOLDER_LINK, conflict="Rename")
+        self.assertEqual(first["status"], "completed")
+        popen = Mock(side_effect=AssertionError("must not download again"))
+        second = self.run_it(popen, link=FOLDER_LINK, conflict="Rename")
+        self.assertEqual(second["status"], "completed")
+        self.assertFalse((self.root / "Downloads" / "Album (1)").exists())
+
+    def test_conflict_race_never_overwrites(self):
+        dest = self.root / "Downloads"
+        dest.mkdir()
+        def popen(argv, shell=False, stdout=None, stderr=None, text=None):
+            staging = Path(argv[2])
+            (staging / "f.bin").write_bytes(b"new")
+            (dest / "f.bin").write_bytes(b"raced-in")  # appears after check
+            return FakeProc()
+        result = self.run_it(popen)
+        self.assertEqual(result["skipped"], ["f.bin"])
+        self.assertEqual((dest / "f.bin").read_bytes(), b"raced-in")
+
+    def test_invalid_state_rejected(self):
+        dest = self.root / "Downloads"
+        dest.mkdir()
+        (dest / ".megatodrive-state.json").write_text(
+            json.dumps({"x": {"completed": [{"name": "../evil", "size": 1}]}}))
+        with self.assertRaises(ValueError):
+            self.run_it(fake_popen_factory({"f.bin": b"d"}))
+
+    def test_symlink_staging_rejected(self):
+        dest = self.root / "Downloads"
+        dest.mkdir()
+        outside = Path(self.tmp.name) / "outside"
+        outside.mkdir()
+        os.symlink(outside, dest / ".megatodrive-staging")
+        with self.assertRaises(ValueError):
+            self.run_it(fake_popen_factory({"f.bin": b"d"}))
+
+    def test_silent_subprocess_timeout(self):
+        import time as _time
+        class SilentProc(FakeProc):
+            def __init__(self):
+                self.stdout = io.StringIO("")
+                self._rc = None
+                self.terminated = False
+                self.killed = False
+            def poll(self):
+                return self._rc
+            def wait(self, timeout=None):
+                self._rc = -15
+                return self._rc
+        holder = {}
+        def popen(argv, shell=False, stdout=None, stderr=None, text=None):
+            # real pipe that stays silent: use os.pipe read end
+            r, w = os.pipe()
+            holder["w"] = w
+            proc = SilentProc()
+            proc.stdout = os.fdopen(r, "r")
+            holder["proc"] = proc
+            return proc
+        start = _time.monotonic()
+        result = self.run_it(popen, timeout=1)
+        elapsed = _time.monotonic() - start
+        os.close(holder["w"])
+        self.assertLess(elapsed, 5)
+        self.assertEqual(result["status"], "incomplete-unverified")
+        self.assertTrue(holder["proc"].terminated)
+        self.assertEqual(result["files"], [])
+
+    def test_unconfirmed_cancellation_not_published(self):
+        def popen(argv, shell=False, stdout=None, stderr=None, text=None):
+            Path(argv[2], "f.bin").write_bytes(b"partial")
+            return FakeProc(interrupt=True)
+        result = self.run_it(popen)
+        self.assertEqual(result["status"], "incomplete-unverified")
+        self.assertFalse((self.root / "Downloads" / "f.bin").exists())
+
+    def test_verified_cancellation(self):
+        def popen(argv, shell=False, stdout=None, stderr=None, text=None):
+            return FakeProc(interrupt=True)
+        result = self.run_it(popen, cancel_verifier=lambda proc: True)
+        self.assertEqual(result["status"], "cancelled")

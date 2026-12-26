@@ -26,20 +26,33 @@ Run the three cells in order:
   signing key. System libraries are never downgraded.
 - Destinations are confined to the mounted Drive; paths with spaces
   work. Link decryption keys are redacted from logs.
-- Downloads land in a per-job staging folder
-  (`.megatodrive-staging/`) inside the destination and are moved into
-  place only after `mega-get` exits successfully, so partial files
-  never look like finished downloads.
+- Each download attempt is isolated in its own staging folder
+  (`.megatodrive-staging/<job>/attempt-*/`) inside the destination.
+  Only files produced by that attempt are published, and only after
+  `mega-get` exits successfully. Partial files from earlier attempts
+  are preserved separately and are never published.
 - Existing files are never silently overwritten. Conflict policy:
   **Skip** (default) leaves the existing file and reports it, or
   **Rename** saves the new file as `name (1).ext`, etc.
-- An optional rename applies only to a single completed file/folder
-  and must be a plain file name.
-- Job state (`.megatodrive-state.json` in the destination) records
-  completed files with sizes, so re-running the same link does not
-  download duplicates. Partial data is kept in staging for retry;
-  resume across different Colab runtimes is not guaranteed.
-- Cancelling stops only this job's own `mega-get` process.
+- An optional rename applies only to a single completed file and
+  must be a plain file name. Publishing uses exclusive creation, so
+  a file that appears in the destination mid-transfer is never
+  overwritten, even in a race.
+- Job state (`.megatodrive-state.json` in the destination, written
+  atomically and schema-validated) records completed files and
+  folders with a recursive size manifest, so re-running the same
+  link — including in Rename mode — does not download duplicates.
+  Skipped conflicts are recorded separately from verified downloads.
+  Invalid state or symlinked reserved paths are rejected, not
+  guessed around.
+- The Drive write check uses an exclusively created unique probe
+  file and deletes only its own probe.
+- Timeouts are enforced even when `mega-get` prints nothing.
+  Cancelling stops only this job's own `mega-get` process; because
+  no verified MEGAcmd transfer tag is available, an unconfirmed stop
+  is reported as `incomplete-unverified`, staged files are not
+  published, and no automatic retry happens. Other transfers are
+  never cancelled.
 
 ## Limitations
 
