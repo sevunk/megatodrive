@@ -44,10 +44,13 @@ Run the three cells in order:
   link — including in Rename mode — does not download duplicates.
   Skipped conflicts are recorded separately from verified downloads.
   Invalid state or symlinked reserved paths are rejected, not
-  guessed around.
+  guessed around. Internal `.megatodrive-*` names cannot be used as
+  download or rename targets, and the full staging path down to the
+  attempt folder is validated against symlink escapes.
 - The Drive write check uses an exclusively created unique probe
   file and deletes only its own probe.
-- Timeouts are enforced even when `mega-get` prints nothing.
+- Timeouts are enforced even when `mega-get` prints nothing,
+  prints without newlines, or closes its output while running.
   Cancelling stops only this job's own `mega-get` process; because
   no verified MEGAcmd transfer tag is available, an unconfirmed stop
   is reported as `incomplete-unverified`, staged files are not

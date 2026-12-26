@@ -386,3 +386,89 @@ class HotfixRegressionTests(TransferTests):
             return FakeProc(interrupt=True)
         result = self.run_it(popen, cancel_verifier=lambda proc: True)
         self.assertEqual(result["status"], "cancelled")
+
+
+class GapRegressionTests(TransferTests):
+    def test_rename_to_internal_name_blocked(self):
+        with self.assertRaisesRegex(ValueError, "Reserved"):
+            self.run_it(fake_popen_factory({"f.bin": b"payload"}),
+                        rename_to=".megatodrive-state.json")
+        dest = self.root / "Downloads"
+        self.assertFalse((dest / ".megatodrive-state.json").exists())
+
+    def test_publish_internal_name_blocked_file_and_ledger_intact(self):
+        result = self.run_it(
+            fake_popen_factory({".megatodrive-state.json": b"payload"}))
+        self.assertEqual(result["status"], "incomplete-unverified")
+        self.assertEqual(result["files"], [])
+        dest = self.root / "Downloads"
+        # Ledger was not created over the download, download kept staged.
+        self.assertFalse((dest / ".megatodrive-state.json").exists())
+        staged = list((dest / ".megatodrive-staging").rglob(
+            ".megatodrive-state.json"))
+        self.assertEqual(len(staged), 1)
+        self.assertEqual(staged[0].read_bytes(), b"payload")
+
+    def test_symlinked_job_folder_rejected(self):
+        dest = self.root / "Downloads"
+        staging = dest / ".megatodrive-staging"
+        staging.mkdir(parents=True)
+        outside = Path(self.tmp.name) / "outside"
+        outside.mkdir()
+        os.symlink(outside, staging / NS["_job_key"](LINK))
+        with self.assertRaisesRegex(ValueError, "symlink"):
+            self.run_it(fake_popen_factory({"f.bin": b"d"}))
+        self.assertEqual(list(outside.iterdir()), [])
+
+    def _pipe_proc(self, write_bytes, close_write):
+        import time as _time
+        holder = {}
+        class PipeProc(FakeProc):
+            def __init__(self, read_fd):
+                self.stdout = os.fdopen(read_fd, "rb")
+                self._rc = None
+                self.terminated = False
+                self.killed = False
+            def poll(self):
+                return self._rc
+            def wait(self, timeout=None):
+                if self._rc is None and timeout is not None:
+                    raise subprocess.TimeoutExpired("mega-get", timeout)
+                if self._rc is None:
+                    self._rc = -15
+                return self._rc
+            def terminate(self):
+                self.terminated = True
+                self._rc = -15
+        def popen(argv, shell=False, stdout=None, stderr=None, text=None):
+            r, w = os.pipe()
+            if write_bytes:
+                os.write(w, write_bytes)
+            if close_write:
+                os.close(w)
+            else:
+                holder["w"] = w
+            proc = PipeProc(r)
+            holder["proc"] = proc
+            return proc
+        start = _time.monotonic()
+        result = self.run_it(popen, timeout=1)
+        elapsed = _time.monotonic() - start
+        if "w" in holder:
+            os.close(holder["w"])
+        return result, elapsed, holder["proc"]
+
+    def test_no_newline_output_respects_deadline(self):
+        result, elapsed, proc = self._pipe_proc(b"progress without newline",
+                                                close_write=False)
+        self.assertLess(elapsed, 5)
+        self.assertEqual(result["status"], "incomplete-unverified")
+        self.assertTrue(proc.terminated)
+        self.assertEqual(result["files"], [])
+
+    def test_closed_stdout_respects_deadline(self):
+        result, elapsed, proc = self._pipe_proc(b"done\n", close_write=True)
+        self.assertLess(elapsed, 5)
+        self.assertEqual(result["status"], "incomplete-unverified")
+        self.assertTrue(proc.terminated)
+        self.assertEqual(result["files"], [])
